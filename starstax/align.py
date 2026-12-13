@@ -61,8 +61,13 @@ class AlignResult:
     message: str = ""
 
 
-def _similarity_lsq(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+def _similarity_lsq(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
+    if len(src) < 6:
+        return None
+    try:
+        M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+    except cv2.error:
+        return None
     return M
 
 
@@ -76,11 +81,33 @@ def align(ref: Triangles, ref_flux: np.ndarray, frame_pts: np.ndarray, frame_flu
     hit = np.isfinite(d)
     if hit.sum() < 3:
         return AlignResult(False, ident, message="no pattern match")
-    src = tri.pts[tri.verts[hit]].reshape(-1, 2).astype(np.float32)
-    dst = ref.pts[ref.verts[j[hit]]].reshape(-1, 2).astype(np.float32)
-    M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0,
-                                         maxIters=4000, confidence=0.999, refineIters=10)
-    if M is None or inl is None or inl.sum() < 6:
+    fv, rv = tri.verts[hit].ravel(), ref.verts[j[hit]].ravel()
+    M = None
+    for attempt in (0, 1):
+        if attempt == 0:
+            # every vertex of every matched triangle (stars repeat; usually fine)
+            src, dst = tri.pts[fv], ref.pts[rv]
+        else:
+            # A reference star that sits in many falsely matched triangles can make
+            # RANSAC "agree" on that one star repeated: a zero-scale transform. Retry
+            # with mutual-best pairs, so each star is used once.
+            pairs, votes = np.unique(np.column_stack([fv, rv]), axis=0, return_counts=True)
+            o = np.lexsort((-votes, pairs[:, 0]))
+            best_f = o[np.r_[True, pairs[o, 0][1:] != pairs[o, 0][:-1]]]
+            o = np.lexsort((-votes, pairs[:, 1]))
+            best_r = o[np.r_[True, pairs[o, 1][1:] != pairs[o, 1][:-1]]]
+            p = pairs[np.intersect1d(best_f, best_r)]
+            if len(p) < 6:
+                break
+            src, dst = tri.pts[p[:, 0]], ref.pts[p[:, 1]]
+        M, inl = cv2.estimateAffinePartial2D(src.astype(np.float32), dst.astype(np.float32),
+                                             method=cv2.RANSAC, ransacReprojThreshold=3.0,
+                                             maxIters=4000, confidence=0.999, refineIters=10)
+        if M is not None and inl is not None and inl.sum() >= 6 and \
+                0.9 < np.sqrt(abs(np.linalg.det(M[:, :2]))) < 1.1:
+            break
+        M = None
+    if M is None:
         return AlignResult(False, ident, message="RANSAC failed")
 
     # Refine with all stars (not just the bright pattern stars)
@@ -97,11 +124,12 @@ def align(ref: Triangles, ref_flux: np.ndarray, frame_pts: np.ndarray, frame_flu
         # enforce one-to-one
         _, first = np.unique(jj[m], return_index=True)
         sel = np.nonzero(m)[0][first]
-        pairs_f, pairs_r = sel, jj[sel]
-        M2 = _similarity_lsq(fp[pairs_f].astype(np.float32), ref_all[pairs_r].astype(np.float32))
+        if len(sel) < 6:
+            break
+        M2 = _similarity_lsq(fp[sel].astype(np.float32), ref_all[jj[sel]].astype(np.float32))
         if M2 is None:
             break
-        M = M2
+        M, pairs_f, pairs_r = M2, sel, jj[sel]
     if pairs_f is None or len(pairs_f) < 6:
         return AlignResult(False, ident, message="refinement failed")
     proj = fp[pairs_f] @ M[:, :2].T + M[:, 2]

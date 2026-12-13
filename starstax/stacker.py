@@ -361,7 +361,11 @@ class Stacker:
             if f.stars is None or len(f.stars) < 8:
                 f.aligned, f.align_msg = False, "too few stars"
                 return
-            r = al.align(rtri, rst.flux, f.stars.xy(), f.stars.flux)
+            try:
+                r = al.align(rtri, rst.flux, f.stars.xy(), f.stars.flux)
+            except Exception as e:  # noqa: BLE001 - one odd frame must not stop the stack
+                f.aligned, f.align_msg, f.matrix = False, f"alignment error ({e.__class__.__name__})", None
+                return
             f.aligned, f.align_msg, f.flux_ratio = r.ok, r.message, r.flux_ratio
             f.matrix = al.scale_matrix(r.matrix, 2.0) if r.ok else None
 
