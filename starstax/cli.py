@@ -4,6 +4,7 @@ Examples
 --------
   python -m starstax.cli stack "D:/Seestar/M 81_sub" -o M81.fit --render M81.jpg
   python -m starstax.cli process M81.fit -o M81.tif --set stretch=0.6 star_intensity=0.7
+  python -m starstax.cli combine M81.fit "D:/Seestar/M 81" -o M81_combined.fit
 """
 from __future__ import annotations
 
@@ -67,6 +68,48 @@ def cmd_process(a) -> None:
     print(f"Saved {a.output}")
 
 
+def cmd_combine(a) -> None:
+    from . import combine as cb
+    img, cov, hdr = load_stack(a.input)
+    meta = dict(hdr)
+    sessions = cb.sessions_from_meta(meta)
+    sources = []
+    for item in a.stacks:
+        if os.path.isdir(item):
+            sources += cb.find_candidates(item)
+        else:
+            sources.append(cb.describe(item))
+    if not sources:
+        raise SystemExit("No stacks to combine.")
+    if sessions is None:
+        # older stack: assume it holds every night of the raw folders given and of
+        # the Seestar stacks' "_sub" sibling folders
+        sessions, used = cb.infer_raw_sessions(
+            sources, [cb.logged_source(a.input)] + [d for d in a.stacks if os.path.isdir(d)])
+        if used:
+            print("Note: this stack doesn't record its nights; assuming it contains every "
+                  "night of the raw frames in: " + ", ".join(used))
+    cb.plan(meta, sessions, sources)
+    if a.all:
+        for s in sources:
+            s.use = True
+    print(cb.CAVEAT)
+    if sessions is None:
+        print("WARNING: this stack doesn't record its nights; overlap with raw frames can't be checked.")
+    for s in sources:
+        print(f"  {'use ' if s.use else 'skip'} {s.name}  {s.frames} frames  {s.note}")
+    if not any(s.use for s in sources):
+        raise SystemExit("Nothing to add: none of these stacks brings new light "
+                         "(use --all to force).")
+    res = cb.combine(img, cov, meta, sources, sessions, a.threads, _progress(),
+                     log=lambda m: print(m, flush=True))
+    for s in sources:
+        if s.use:
+            print(f"  {s.name}: {s.status}")
+    save_stack(res, a.output)
+    print(f"Saved combined stack: {a.output}")
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="starstax", description="Seestar S50 stacking & processing")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -92,6 +135,16 @@ def main(argv=None) -> None:
     p.add_argument("--view", default="Final")
     p.add_argument("--set", nargs="*", help="processing levers, e.g. stretch=0.6")
     p.set_defaults(func=cmd_process)
+    c = sub.add_parser("combine", help="add finished stacks (e.g. Seestar Stacked_*.fit) "
+                                       "to a StarStax stack")
+    c.add_argument("input", help="StarStax linear stack (.fit)")
+    c.add_argument("stacks", nargs="+",
+                   help="stack files, or folders (a raw '_sub' folder finds its Seestar stacks)")
+    c.add_argument("-o", "--output", required=True)
+    c.add_argument("--all", action="store_true",
+                   help="use every stack given, even duplicates (not recommended)")
+    c.add_argument("--threads", type=int, default=4)
+    c.set_defaults(func=cmd_combine)
     a = ap.parse_args(argv)
     a.func(a)
 

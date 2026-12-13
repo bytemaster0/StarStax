@@ -103,10 +103,53 @@ reduction works at the native sensor scale, and blur radii scale with the
 image. A drizzled image therefore looks like a normal one, only with finer
 detail.
 
+## Adding the Seestar's own stacks
+
+The Seestar saves two folders per target:
+
+* `M 81_sub`: the individual raw frames (`Light_*.fit`), but only when frame
+  saving is switched on. Stack this folder.
+* `M 81`: the Seestar's finished in-camera stacks (`Stacked_<N>_*.fit`), one per
+  session. These exist even for nights whose raw frames were not saved.
+
+After stacking, **Combine with Seestar stacks…** adds the light from those
+extra nights. StarStax finds the Seestar stacks next to your raw folder and
+pre-selects only the useful ones. It skips:
+
+* stacks from the same session as your raw frames, which would count that light twice;
+* stacks contained in a larger one, because the Seestar saves running totals;
+* stacks taken with a different filter;
+* stacks of a different target.
+
+Each selected stack is aligned (field rotation between nights is handled),
+flattened, matched in brightness and colour, weighted by its measured noise,
+and blended in with feathered edges. The result is saved as a new
+`…_combined_…fit` stack with a `.log` describing what went in.
+
+Stacks record which nights they contain, so that check is exact. Stacks made
+with an older StarStax don't. For those, StarStax looks for the raw folder:
+the folder named in the stack's `.log`, the open raw folder (if it is the same
+target), or the `_sub` folder next to the Seestar stacks you add. It then
+treats every night in that folder as already in the stack. That may skip a
+stack that would have added light, but it never counts light twice. If no raw
+folder can be found, the dialog shows a red warning and you choose by hand.
+
+> **This is not the same as stacking raw frames.** The Seestar's stacks were
+> debayered, aligned and averaged inside the telescope, so StarStax cannot
+> grade, weight or reject their individual frames, remove satellites or hot
+> pixels from them, or drizzle them. They add signal (less noise, fainter
+> outer detail) but not sharpness. Whenever you can, keep **frame saving**
+> switched on in the Seestar app so every session has raw frames.
+
+On the author's M81 data (113 min of raw frames plus 4 h of Seestar stacks),
+background noise dropped by about 1.6× and star sharpness stayed the same
+(FWHM 3.08 → 3.12 px).
+
 ## Command line
 
 ```
 python -m starstax stack "D:\Seestar\M 81_sub" -o M81.fit --render M81.jpg
 python -m starstax stack "D:\Seestar\M 81_sub" -o M81_dz.fit --drizzle 2 --pixfrac 0.75
+python -m starstax combine M81.fit "D:\Seestar\M 81_sub" -o M81_combined.fit
 python -m starstax process M81.fit -o M81.tif --set stretch=0.6 star_intensity=0.7
 ```

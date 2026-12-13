@@ -301,6 +301,7 @@ class Stars:
     stars: StarList
     radii: np.ndarray
     smooth: np.ndarray | None = None   # starless without synthetic noise
+    halo: np.ndarray | None = None     # (H, W) 0..1 zone around bright stars
 
 
 def _fill_holes(img: np.ndarray, hole: np.ndarray) -> np.ndarray:
@@ -327,6 +328,9 @@ def _fill_holes(img: np.ndarray, hole: np.ndarray) -> np.ndarray:
     sm = gblur(out, 1.0)
     out[hole] = sm[hole]
     return out
+
+
+HALO_K = 0.6   # halo edge on the ray-averaged profile, in units of top-hat noise
 
 
 def separate_stars(lin: Linear, p: Params) -> Stars:
@@ -393,14 +397,32 @@ def separate_stars(lin: Linear, p: Params) -> Stars:
         below = prof < 2.0 * noise_s
         first = np.where(below.any(axis=2), below.argmax(axis=2), rmax)
         radius = np.median(first, axis=1).astype(np.float32) + 1.0
+        # faint wide halos drown in per-pixel noise (especially when drizzled):
+        # the mean over the 16 rays is 4x less noisy and shows where they end
+        pm = prof.mean(axis=1)
+        bm = pm < HALO_K * noise_s
+        first_m = np.where(bm.any(axis=1), bm.argmax(axis=1), rmax).astype(np.float32) + 1.0
+        halo_star = big | (th_peak > 300 * noise_s)      # only bright stars have such halos
+        radius = np.where(halo_star, np.maximum(radius, first_m), radius)
         # cap with a PSF model (Moffat-ish wings) so nebulosity can't inflate it
         sig_psf = fwhm / 2.355
         cap = 2.5 * sig_psf * np.sqrt(2 * np.log(np.maximum(th_peak / (2 * noise_s), 1.5))) + 0.7 * fwhm
         cap = np.where(st.saturated, np.maximum(cap, 12 * fwhm), cap)
+        # bright stars carry the S50's wide blue halo far beyond the PSF core:
+        # let the measured extent (on the brightest channel) decide for them
+        cap = np.where(halo_star & ~st.saturated, np.maximum(cap, 8 * fwhm), cap)
         radius = np.clip(radius, 0.8 * fwhm, cap)
         radius = radius * 1.15 * float(p.star_mask) + 0.5
     else:
         radius = np.zeros(0, np.float32)
+        halo_star = np.zeros(0, bool)
+    # zone around bright stars: whatever colour is left there in the starless
+    # image is halo residue (the S50's blue fringe), not nebula or galaxy
+    zone = np.zeros((H, W), np.uint8)
+    for x, y, r in zip(st.x[halo_star], st.y[halo_star], radius[halo_star]):
+        cv2.circle(zone, (int(round(x * 4)), int(round(y * 4))), int(round(r * 1.3 * 4)), 1, -1,
+                   lineType=cv2.LINE_8, shift=2)
+    halo = gblur(zone.astype(np.float32), max(1.0, fwhm))
     hard = np.zeros((H, W), np.uint8)
     for x, y, r in zip(st.x, st.y, radius):
         cv2.circle(hard, (int(round(x * 4)), int(round(y * 4))), int(round(r * 4)), 1, -1,
@@ -417,7 +439,7 @@ def separate_stars(lin: Linear, p: Params) -> Stars:
                  * mask[..., None])
     starless = img * (1 - mask[..., None]) + starless * mask[..., None]
     return Stars(mask.astype(np.float32), starless.astype(np.float32), st, radius,
-                 smooth.astype(np.float32))
+                 smooth.astype(np.float32), halo.astype(np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +770,20 @@ def render(lin: Linear, stars: Stars, p: Params, view: str = "Final", scale: flo
     s = apply_detail(s, sky, float(p.detail), float(p.sharpen), scale)
     s = scnr(s, float(p.scnr))
     s = saturate(s, float(p.saturation), sky)
+    if stars.halo is not None and float(p.halo_fix) > 0:
+        # blue halo residue around bright stars: pull blue down to the other
+        # channels there (red nebulae and yellow galaxy light are untouched)
+        # Compare with the local background colour around the zone, so a blue
+        # sky or blue galaxy arm is left alone: only *excess* blue is removed.
+        z = np.clip(stars.halo * float(p.halo_fix) * 1.2, 0, 1)
+        if z.max() > 0.01:
+            out_w = (1 - np.clip(stars.halo * 2, 0, 1)).astype(np.float32)
+            sg = 25 * scale
+            bg = gblur_fast(s * out_w[..., None], sg) / np.maximum(gblur_fast(out_w, sg), 1e-3)[..., None]
+            d = s - bg
+            excess = d[..., 2] - np.maximum(np.maximum(d[..., 0], d[..., 1]), 0)
+            s = s.copy()
+            s[..., 2] -= z * np.maximum(excess, 0)
     # black point: darken the sky while keeping faint signal
     bp = float(p.black) * 0.85 * sky
     s = np.clip((s - bp) / (1 - bp), 0, 1)
@@ -855,8 +891,10 @@ class Processor:
             size = (max(1, int(w * scale)), max(1, int(h * scale)))
             rs = lambda a: cv2.resize(a, size, interpolation=cv2.INTER_AREA)
             self._small = (dataclasses.replace(lin, img=rs(lin.img), background=rs(lin.background)),
-                           Stars(rs(st.mask), rs(st.starless), st.stars, st.radii,
-                                 rs(st.smooth) if st.smooth is not None else None))
+                           dataclasses.replace(
+                               st, mask=rs(st.mask), starless=rs(st.starless),
+                               smooth=rs(st.smooth) if st.smooth is not None else None,
+                               halo=rs(st.halo) if st.halo is not None else None))
             self._small_key = key
         return self._small
 

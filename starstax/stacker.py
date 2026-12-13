@@ -631,6 +631,9 @@ class Stacker:
             "STACKCNT": len(acc), "EXPTIME": total_exp, "EXPOSURE": ref.exposure,
             "DATE-OBS": acc[0].date, "REFFRAME": ref.name[:60],
         }
+        # which nights went in (lets "combine stacks" skip duplicate sessions)
+        from .combine import sessions_from_times, sessions_to_meta
+        meta.update(sessions_to_meta(sessions_from_times([f.date for f in acc])))
         if dz is not None:
             meta["DRIZZLE"] = float(dz.scale)
             meta["PIXFRAC"] = float(dz.pixfrac)

@@ -11,13 +11,14 @@ import numpy as np
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import __version__
+from . import combine as cb
 from .processing import VIEWS, Params, Processor, save_image, to_uint8
 from .stacker import Cancelled, StackConfig, Stacker, load_stack, save_stack
 
@@ -279,6 +280,146 @@ class ExportThread(QThread):
             self.failed.emit(traceback.format_exc())
 
 
+class CombineThread(QThread):
+    progress = Signal(str, int, int)
+    log = Signal(str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, img, cov, meta, sources, sessions, threads):
+        super().__init__()
+        self.args = (img, cov, meta, sources, sessions, threads)
+        self.cancel = threading.Event()
+
+    def run(self):
+        img, cov, meta, sources, sessions, threads = self.args
+        try:
+            res = cb.combine(img, cov, meta, sources, sessions, threads,
+                             progress=lambda l, d, t: self.progress.emit(l, d, t),
+                             cancel=self.cancel, log=self.log.emit)
+            self.done.emit(res)
+        except Cancelled:
+            self.failed.emit("Cancelled.")
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e) if isinstance(e, RuntimeError) else traceback.format_exc())
+
+
+class CombineDialog(QDialog):
+    """Pick finished stacks (e.g. the Seestar's Stacked_*.fit) to add to the current one."""
+
+    COLS = ("Stack", "Frames", "Integration", "Last frame (UTC)", "Note")
+
+    def __init__(self, parent, sources, meta, sessions, start_dir, raw_folders=()):
+        """``sessions``: the nights recorded in the stack, or None for an older stack;
+        then they are inferred from ``raw_folders`` and the stacks' ``_sub`` folders."""
+        super().__init__(parent)
+        self.setWindowTitle("Combine with other stacks")
+        self.resize(980, 520)
+        self.sources, self.meta, self.sessions, self.start_dir = sources, meta, sessions, start_dir
+        self.recorded = sessions is not None
+        self.raw_folders = [f for f in raw_folders if f]
+        lay = QVBoxLayout(self)
+        intro = QLabel(
+            "Adds the light from finished stacks, typically the Seestar's own "
+            "<i>Stacked_*.fit</i> files from nights whose raw frames were not saved. "
+            "They are aligned, matched in brightness and colour, and weighted by their "
+            "measured noise.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        warn = QLabel("<b>Note:</b> " + cb.CAVEAT)
+        warn.setWordWrap(True)
+        warn.setStyleSheet("color:#f0c060;")
+        lay.addWidget(warn)
+        self.w_sess = QLabel()
+        self.w_sess.setWordWrap(True)
+        self.w_sess.setVisible(not self.recorded)
+        lay.addWidget(self.w_sess)
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh.setStretchLastSection(True)
+        lay.addWidget(self.table)
+        row = QHBoxLayout()
+        b_add = QPushButton("Add files…")
+        b_add.clicked.connect(self.add_files)
+        row.addWidget(b_add)
+        b_auto = QPushButton("Auto-select")
+        b_auto.setToolTip("Tick the stacks that add new nights; untick duplicates.")
+        b_auto.clicked.connect(self.auto)
+        row.addWidget(b_auto)
+        row.addStretch(1)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Combine")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+        self.auto()
+
+    def fill(self):
+        self.table.setRowCount(len(self.sources))
+        for r, s in enumerate(self.sources):
+            it = QTableWidgetItem(s.name)
+            it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if s.use else Qt.Unchecked)
+            it.setToolTip(s.path)
+            self.table.setItem(r, 0, it)
+            end = max((b for _, b in s.sessions), default=None)
+            vals = (str(s.frames or "?"), f"{s.exposure / 60:.0f} min" if s.exposure else "?",
+                    f"{end:%Y-%m-%d %H:%M}" if end else "?", s.note)
+            for c, v in enumerate(vals, 1):
+                self.table.setItem(r, c, QTableWidgetItem(v))
+
+    def _infer_sessions(self):
+        """Older stack: assume it holds every night of the matching raw folders."""
+        if self.recorded:
+            return
+        self.sessions, used = cb.infer_raw_sessions(self.sources, self.raw_folders)
+        if used:
+            names = ", ".join("<i>%s</i>" % os.path.basename(os.path.normpath(f)) for f in used)
+            self.w_sess.setText(
+                "This stack doesn't record which nights it covers (it was made with an "
+                f"older StarStax), so every night with raw frames in {names} is treated as "
+                "already included. That may skip a stack that would have added light, but "
+                "never counts light twice.")
+            self.w_sess.setStyleSheet("color:#aaa;")
+        else:
+            self.w_sess.setText(
+                "<b>This stack does not record which nights it covers</b> (it was made with "
+                "an older StarStax) and no raw-frame folder was found for these stacks. "
+                "Don't tick stacks from the same nights as your raw frames, or that light "
+                "is counted twice.")
+            self.w_sess.setStyleSheet("color:#ff8060;")
+
+    def auto(self):
+        self._infer_sessions()
+        cb.plan(self.meta, self.sessions, self.sources)
+        self.fill()
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add stacks", self.start_dir, "FITS stacks (*.fit *.fits *.fts);;All files (*)")
+        known = {s.path for s in self.sources}
+        for p in paths:
+            if p not in known:
+                try:
+                    self.sources.append(cb.describe(p))
+                except Exception as e:  # noqa: BLE001
+                    QMessageBox.warning(self, "Cannot read", f"{p}\n{e}")
+        if paths:
+            self.start_dir = os.path.dirname(paths[0])
+            self.auto()
+
+    def chosen(self):
+        for r, s in enumerate(self.sources):
+            s.use = self.table.item(r, 0).checkState() == Qt.Checked
+        return [s for s in self.sources if s.use]
+
+
 # ---------------------------------------------------------------------------
 # main window
 # ---------------------------------------------------------------------------
@@ -292,8 +433,10 @@ class MainWindow(QMainWindow):
         self.proc: Processor | None = None
         self.params = Params()
         self.result = None
+        self.stack_path = ""      # file the current stack was opened from
         self.stack_thread: StackThread | None = None
         self.export_thread: ExportThread | None = None
+        self.combine_thread: CombineThread | None = None
         self.token = 0
         self.levers: dict[str, Lever] = {}
 
@@ -360,6 +503,13 @@ class MainWindow(QMainWindow):
         b_stk = QPushButton("Open stacked image…")
         b_stk.clicked.connect(self.open_stack)
         sl.addWidget(b_stk)
+        self.b_combine = QPushButton("Combine with Seestar stacks…")
+        self.b_combine.setToolTip(
+            "Add the light from the Seestar's own stacks (Stacked_*.fit) for nights whose raw "
+            "frames weren't saved.\n" + cb.CAVEAT)
+        self.b_combine.clicked.connect(self.combine_stacks)
+        self.b_combine.setEnabled(False)
+        sl.addWidget(self.b_combine)
         self.src_label = QLabel("No folder selected")
         self.src_label.setWordWrap(True)
         self.src_label.setStyleSheet("color:#aaa;")
@@ -524,6 +674,7 @@ class MainWindow(QMainWindow):
             ("Open stacked image…", self.open_stack, "Ctrl+Shift+O"),
             ("Export image…", self.export, "Ctrl+E"),
             ("Save linear stack (FITS)…", self.save_linear, "Ctrl+S"),
+            ("Combine with Seestar stacks…", self.combine_stacks, "Ctrl+K"),
         ):
             a = QAction(text, self)
             a.setShortcut(key)
@@ -616,9 +767,9 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             self._error("Could not open image", traceback.format_exc())
             return
-        meta = {k: hdr.get(k) for k in META_KEYS}
+        meta = meta_from_header(hdr)
         self.log(f"Opened stack {path}  {img.shape[1]}x{img.shape[0]}")
-        self._set_stack(img, cov, meta, os.path.splitext(os.path.basename(path))[0])
+        self._set_stack(img, cov, meta, os.path.splitext(os.path.basename(path))[0], path)
 
     # -- stacking ----------------------------------------------------------
     def _config(self) -> StackConfig:
@@ -655,6 +806,8 @@ class MainWindow(QMainWindow):
     def cancel_stack(self):
         if self.stack_thread:
             self.stack_thread.cancel.set()
+        if self.combine_thread:
+            self.combine_thread.cancel.set()
 
     def _on_progress(self, label, done, total):
         self.progress.setMaximum(total)
@@ -712,8 +865,9 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(True)
 
     # -- processing --------------------------------------------------------
-    def _set_stack(self, img, cov, meta, name):
+    def _set_stack(self, img, cov, meta, name, path=""):
         self.result = (img, cov, meta, name)
+        self.stack_path = path
         self.proc = Processor(img, cov, meta)
         try:
             self.params = self.proc.auto_params()
@@ -723,6 +877,7 @@ class MainWindow(QMainWindow):
         self.log(f"Auto settings for a {getattr(self.proc, 'field_type', 'generic')} image")
         self.render_thread.set_processor(self.proc)
         self._enable_processing(True)
+        self.b_combine.setEnabled(True)
         self.placeholder.hide()
         self.viewer.show()
         self.viewer._full_size = None
@@ -735,8 +890,84 @@ class MainWindow(QMainWindow):
             info.append(f"{float(meta['EXPTIME']) / 60:.1f} min")
         if meta.get("DRIZZLE"):
             info.append(f"drizzle {float(meta['DRIZZLE']):g}×")
+        if meta.get("COMBINED"):
+            info.append(f"incl. {int(meta['COMBINED'])} in-camera stack(s)")
         self.setWindowTitle(f"{APP} - {' · '.join(info) or name}")
         self._request_render()
+
+    def combine_stacks(self):
+        if not self.result or (self.combine_thread and self.combine_thread.isRunning()):
+            return
+        if self.stack_thread and self.stack_thread.isRunning():
+            return
+        img, cov, meta, name = self.result
+        sessions = cb.sessions_from_meta(meta)
+        # the raw folder this stack came from: the one open (if it is the same target)
+        # or the one its .log names
+        folder = cb.logged_source(self.stack_path) if self.stack_path else ""
+        if not folder and self.stacker and self.stacker.frames and \
+                cb.same_object(meta.get("OBJECT"), self.stacker.frames[0].object):
+            folder = self.stacker.folder
+        cands = cb.find_candidates(folder) if folder else []
+        start = os.path.dirname(cands[0].path) if cands else \
+            self.settings.value("last_combine_dir", folder or self.output_dir())
+        dlg = CombineDialog(self, cands, meta, sessions, start, [folder])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        chosen = dlg.chosen()
+        if not chosen:
+            return
+        self.settings.setValue("last_combine_dir", dlg.start_dir)
+        self._stack_log_from = self.log_box.blockCount()
+        self.log(f"Combining {name} with: " + ", ".join(s.name for s in chosen))
+        self.combine_thread = CombineThread(img, cov, meta, chosen, dlg.sessions,
+                                            self.sp_threads.value())
+        self.combine_thread.progress.connect(self._on_progress)
+        self.combine_thread.log.connect(self.log)
+        self.combine_thread.done.connect(lambda res: self._on_combined(res, chosen, name))
+        self.combine_thread.failed.connect(self._on_combine_failed)
+        self.b_combine.setEnabled(False)
+        self.b_stack.setEnabled(False)
+        self.t_stack = time.time()
+        self.b_cancel.setEnabled(True)
+        self.combine_thread.start()
+
+    def _on_combine_failed(self, msg):
+        self.b_cancel.setEnabled(False)
+        self.b_combine.setEnabled(True)
+        self.b_stack.setEnabled(self.stacker is not None)
+        self.progress.setFormat("")
+        if msg == "Cancelled.":
+            self.log("Combining cancelled")
+        else:
+            self._error("Combining failed", msg)
+
+    def _on_combined(self, res, chosen, base_name):
+        self.b_cancel.setEnabled(False)
+        self.b_combine.setEnabled(True)
+        self.b_stack.setEnabled(self.stacker is not None)
+        self.progress.setFormat(f"Combined in {time.time() - self.t_stack:.0f}s")
+        for s in chosen:
+            self.log(f"  {s.name}: {s.status}"
+                     + (f" ({s.weight_share * 100:.0f}% of the weight)" if s.weight_share else ""))
+        obj = (res.meta.get("OBJECT") or "stack").replace(" ", "")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dz = res.meta.get("DRIZZLE")
+        name = (f"{obj}_{res.meta.get('STACKCNT')}x{res.meta.get('EXPOSURE', 0) or 10:g}s"
+                f"{f'_drizzle{dz:g}x' if dz else ''}_combined_{stamp}")
+        out = os.path.join(self.output_dir(), obj)
+        try:
+            os.makedirs(out, exist_ok=True)
+            path = os.path.join(out, name + ".fit")
+            save_stack(res, path)
+            self.log(f"Combined stack saved: {path}")
+            lines = self.log_box.toPlainText().splitlines()[getattr(self, "_stack_log_from", 0):]
+            with open(os.path.join(out, name + ".log"), "w", encoding="utf-8") as fh:
+                fh.write(f"Combined from: {base_name}\nNote: {cb.CAVEAT}\n")
+                fh.write("\n".join(lines) + "\n")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"Could not save combined stack: {e}")
+        self._set_stack(res.image, res.coverage, res.meta, name)
 
     def auto_levers(self):
         if not self.proc:
@@ -841,7 +1072,14 @@ def dark_palette(app: QApplication):
     app.setPalette(p)
 
 
-META_KEYS = ("OBJECT", "FILTER", "STACKCNT", "EXPTIME", "DATE-OBS", "DRIZZLE", "PIXFRAC")
+META_KEYS = ("OBJECT", "FILTER", "STACKCNT", "EXPTIME", "EXPOSURE", "DATE-OBS", "DRIZZLE",
+             "PIXFRAC", "NSESS", "COMBINED", "CMBNOTE")
+
+
+def meta_from_header(hdr: dict) -> dict:
+    meta = {k: hdr.get(k) for k in META_KEYS if hdr.get(k) is not None}
+    meta.update({k: v for k, v in hdr.items() if k.startswith(("SESS", "CMB"))})
+    return meta
 
 
 def main(argv=None):
@@ -855,6 +1093,6 @@ def main(argv=None):
         w.load_folder(argv[1])
     elif len(argv) > 1 and os.path.isfile(argv[1]):
         img, cov, hdr = load_stack(argv[1])
-        w._set_stack(img, cov, {k: hdr.get(k) for k in META_KEYS},
-                     os.path.splitext(os.path.basename(argv[1]))[0])
+        w._set_stack(img, cov, meta_from_header(hdr),
+                     os.path.splitext(os.path.basename(argv[1]))[0], argv[1])
     return app.exec()
