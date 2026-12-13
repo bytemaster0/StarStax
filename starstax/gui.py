@@ -408,12 +408,14 @@ class MainWindow(QMainWindow):
         self.sp_pixfrac = QDoubleSpinBox()
         self.sp_pixfrac.setRange(0.3, 1.0)
         self.sp_pixfrac.setSingleStep(0.05)
-        self.sp_pixfrac.setValue(0.75)
+        self.sp_pixfrac.setValue(float(self.settings.value("pixfrac", 0.75)))
         self.sp_pixfrac.setToolTip("Drizzle drop size (pixfrac). Smaller = sharper but noisier; "
                                    "raise it if you have few frames.")
         self.sp_pixfrac.setEnabled(False)
         self.cmb_drizzle.currentIndexChanged.connect(
             lambda _: self.sp_pixfrac.setEnabled(bool(self.cmb_drizzle.currentData())))
+        i = self.cmb_drizzle.findData(float(self.settings.value("drizzle", 0.0)))
+        self.cmb_drizzle.setCurrentIndex(max(i, 0))
         fl.addRow("Drop size", self.sp_pixfrac)
         self.sp_threads = QSpinBox()
         self.sp_threads.setRange(1, 128)
@@ -632,6 +634,8 @@ class MainWindow(QMainWindow):
         if not self.stacker or (self.stack_thread and self.stack_thread.isRunning()):
             return
         self.settings.setValue("threads", self.sp_threads.value())
+        self.settings.setValue("drizzle", float(self.cmb_drizzle.currentData() or 0.0))
+        self.settings.setValue("pixfrac", self.sp_pixfrac.value())
         self.stack_thread = StackThread(self.stacker, self._config())
         self.stack_thread.progress.connect(self._on_progress)
         self.stack_thread.log.connect(self.log)
@@ -640,6 +644,12 @@ class MainWindow(QMainWindow):
         self.b_stack.setEnabled(False)
         self.b_cancel.setEnabled(True)
         self.t_stack = time.time()
+        self._stack_log_from = self.log_box.blockCount()
+        cfg = self._config()
+        self.log(f"Stack settings: drizzle {'off' if not cfg.drizzle else f'{cfg.drizzle:g}x'}"
+                 f"{f' (drop size {cfg.pixfrac:.2f})' if cfg.drizzle else ''}, keep best "
+                 f"{cfg.keep_percent:g}%, kappa {cfg.kappa:g}, auto-reject {cfg.auto_reject}, "
+                 f"weighting {cfg.weighting}, hot pixels {cfg.fixed_pattern}, threads {cfg.threads}")
         self.stack_thread.start()
 
     def cancel_stack(self):
@@ -677,6 +687,11 @@ class MainWindow(QMainWindow):
             path = os.path.join(out, name + ".fit")
             save_stack(res, path)
             self.log(f"Linear stack saved: {path}")
+            # keep a record of how this stack was made, next to it
+            lines = self.log_box.toPlainText().splitlines()[getattr(self, "_stack_log_from", 0):]
+            with open(os.path.join(out, name + ".log"), "w", encoding="utf-8") as fh:
+                fh.write(f"Source: {self.stacker.folder if self.stacker else ''}\n")
+                fh.write("\n".join(lines) + "\n")
         except Exception as e:  # noqa: BLE001
             self.log(f"Could not save linear stack: {e}")
         self._set_stack(res.image, res.coverage, res.meta, name)
