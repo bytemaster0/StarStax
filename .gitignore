@@ -1,0 +1,37 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Sample / output images (not part of the code) ---
+samples/
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+
+# --- Astronomy data: raw frames and linear stacks ---
+*.fit
+*.fits
+*.fts
+*.part
+
+# --- Editors / OS / tooling ---
+.vscode/
+.idea/
+.claude/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
